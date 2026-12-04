@@ -5,6 +5,7 @@ using MCMCDiagnosticTools: MCMCDiagnosticTools
 
 @public FlexiSummary, collapse
 @public CollapseFunction, CollapseFunctionVec, CollapseFunctionDiagnostic
+@public CollapseFunctionWeighted
 
 const STAT_DIM_NAME = :stat
 function _make_categorical(v::AbstractVector{Symbol})
@@ -308,7 +309,9 @@ the following shortcuts:
  - [`FlexiChains.CollapseFunctionVec`](@ref), for functions which map a vector to a single
    value (e.g. `mean`, `quantile`);
  - [`FlexiChains.CollapseFunctionDiagnostic`](@ref), for MCMC diagnostics which need to know
-   which chain each sample came from (e.g. `rhat`, `ess`).
+   which chain each sample came from (e.g. `rhat`, `ess`);
+ - [`FlexiChains.CollapseFunctionWeighted`](@ref), for functions which map a vector and a
+   vector of per-draw weights to a single value (e.g. a weighted `mean`).
 """
 struct CollapseFunction{F1,F2,F3}
     name::Symbol
@@ -397,6 +400,77 @@ function CollapseFunctionDiagnostic(name::Symbol, f, args...; kwargs...)
         nothing,
         m -> map(c -> f(c, args...; kwargs...), eachcol(m)),
     )
+end
+
+"""
+    FlexiChains.CollapseFunctionWeighted(
+        [name::Symbol,] f, w::StatsBase.AbstractWeights, args...; kwargs...
+    )
+
+Construct a [`FlexiChains.CollapseFunction`](@ref) from a function `f(x, w, args...;
+kwargs...)` which maps a vector `x` and weights `w` to a single value, such as the weighted
+methods of `Statistics.mean` or `Statistics.var` defined in StatsBase.jl.
+
+`w` must contain one weight per draw, matched to the draws in the same order as
+`vec(chain[key])`. When collapsing over one dimension only, `f` is applied to each chain
+(`dims=:iter`) or iteration (`dims=:chain`) with the corresponding subset of the weights.
+If `w` has the wrong length, every key fails and is therefore skipped by
+[`FlexiChains.collapse`](@ref).
+
+`name` defaults to `Symbol(f)`.
+"""
+# `w` is deliberately not type-constrained here (it is in the method below) to avoid an
+# ambiguity with the method that takes a `name::Symbol`.
+function CollapseFunctionWeighted(f, w, args...; kwargs...)
+    return CollapseFunctionWeighted(Symbol(f), f, w, args...; kwargs...)
+end
+function CollapseFunctionWeighted(
+    name::Symbol,
+    f,
+    w::StatsBase.AbstractWeights,
+    args...;
+    kwargs...,
+)
+    function over_chain_iter(m)
+        _check_weights_length(w, length(m))
+        return f(vec(m), w, args...; kwargs...)
+    end
+    function over_chain(m)
+        _check_weights_length(w, length(m))
+        li = LinearIndices(m)
+        return map(
+            i -> f(m[i, :], _subset_weights(w, li[i, :]), args...; kwargs...),
+            axes(m, 1),
+        )
+    end
+    function over_iter(m)
+        _check_weights_length(w, length(m))
+        li = LinearIndices(m)
+        return map(
+            j -> f(m[:, j], _subset_weights(w, li[:, j]), args...; kwargs...),
+            axes(m, 2),
+        )
+    end
+    return CollapseFunction(name, over_chain_iter, over_chain, over_iter)
+end
+
+# `w[idx]` fails in StatsBase for weights backed by e.g. a range or a view, so rebuild the
+# weights from their values (keeping their type, which matters e.g. for `corrected=true`).
+_subset_weights(w::StatsBase.Weights, idx) = StatsBase.weights(w.values[idx])
+_subset_weights(w::StatsBase.AnalyticWeights, idx) = StatsBase.aweights(w.values[idx])
+_subset_weights(w::StatsBase.FrequencyWeights, idx) = StatsBase.fweights(w.values[idx])
+_subset_weights(w::StatsBase.ProbabilityWeights, idx) = StatsBase.pweights(w.values[idx])
+_subset_weights(w::StatsBase.AbstractWeights, idx) = w[idx]
+
+function _check_weights_length(w::StatsBase.AbstractWeights, ndraws::Int)
+    if length(w) != ndraws
+        throw(
+            DimensionMismatch(
+                "expected one weight per draw (i.e. $ndraws weights), but got $(length(w)) weights",
+            ),
+        )
+    end
+    return nothing
 end
 
 function _get_collapse_func(cf::CollapseFunction, dims::Symbol)
@@ -490,7 +564,9 @@ the following shortcuts:
  - [`FlexiChains.CollapseFunctionVec`](@ref) for functions that map a vector to a single
    value, such as `Statistics.mean`;
  - [`FlexiChains.CollapseFunctionDiagnostic`](@ref) for MCMC diagnostics, such as
-   `MCMCDiagnosticTools.rhat`.
+   `MCMCDiagnosticTools.rhat`;
+ - [`FlexiChains.CollapseFunctionWeighted`](@ref) for functions that take per-draw weights,
+   such as the weighted version of `Statistics.mean`.
 
 ```julia
 using FlexiChains: collapse, CollapseFunctionVec
@@ -767,6 +843,81 @@ function Statistics.quantile(
         drop_stat_dim=true,
     )
 end
+
+# Weighted statistics
+
+function _weighted_stat_docstring(func_name, short_name)
+    return """
+        $(func_name)(
+            chain::FlexiChain{TKey},
+            w::StatsBase.AbstractWeights;
+            dims::Symbol=:both,
+            warn::Bool=true,
+            split_varnames::Bool=true,
+            kwargs...
+        ) where {TKey}
+
+    Calculate the $(short_name) for each key in the `chain`, weighting each draw by the
+    corresponding entry of `w` (using the weighted method of [`$(func_name)`](@extref)
+    defined in StatsBase.jl, to which other keyword arguments are forwarded).
+
+    `w` must contain one weight per draw, matched to the draws in the same order as
+    `vec(chain[key])`; otherwise a `DimensionMismatch` is thrown. For example, for a
+    continuous-time Markov jump process sampler that stores the holding time of each visited
+    state under `Extra(:holding_time)`,
+
+    ```julia
+    $(func_name)(chain, StatsBase.weights(vec(chain[Extra(:holding_time)])))
+    ```
+
+    gives the time-averaged $(short_name) of the trajectory. (For the variance and standard
+    deviation, this holds with StatsBase's default `corrected=false`.)
+
+    The other keyword arguments behave as for the unweighted version.
+    """
+end
+
+"""
+    @_forward_weighted_stat(func)
+
+Helper macro to define `func(chain, w::StatsBase.AbstractWeights; dims, warn, kwargs...)`
+using [`CollapseFunctionWeighted`](@ref).
+"""
+macro _forward_weighted_stat(func)
+    return quote
+        function $(esc(func))(
+            chn::FlexiChain{TKey},
+            w::StatsBase.AbstractWeights;
+            dims::Symbol=:both,
+            warn::Bool=true,
+            split_varnames::Bool=true,
+            kwargs...,
+        ) where {TKey}
+            _check_weights_length(w, niters(chn) * nchains(chn))
+            return collapse(
+                chn,
+                [CollapseFunctionWeighted($(esc(func)), w; kwargs...)];
+                dims=dims,
+                split_varnames=split_varnames,
+                warn=warn,
+                drop_stat_dim=true,
+            )
+        end
+    end
+end
+
+"""
+$(_weighted_stat_docstring("Statistics.mean", "mean"))
+"""
+@_forward_weighted_stat Statistics.mean
+"""
+$(_weighted_stat_docstring("Statistics.var", "variance"))
+"""
+@_forward_weighted_stat Statistics.var
+"""
+$(_weighted_stat_docstring("Statistics.std", "standard deviation"))
+"""
+@_forward_weighted_stat Statistics.std
 
 """
     StatsBase.summarystats(

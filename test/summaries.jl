@@ -6,6 +6,7 @@ using FlexiChains:
     CollapseFunction,
     CollapseFunctionDiagnostic,
     CollapseFunctionVec,
+    CollapseFunctionWeighted,
     FlexiChain,
     FlexiSummary,
     Parameter,
@@ -19,7 +20,8 @@ using MCMCDiagnosticTools: ess, rhat, mcse
 using OrderedCollections: OrderedDict
 using Random: Random, randn
 using Statistics
-using StatsBase: geomean, harmmean, mad, iqr, autocor
+using StatsBase:
+    geomean, harmmean, mad, iqr, autocor, weights, pweights, aweights, fweights, uweights
 using Test
 
 const ENABLED_SUMMARY_FUNCS = [mean, median, minimum, maximum, std, var, sum, prod]
@@ -294,6 +296,64 @@ const MEAN_STD = [CollapseFunctionVec(mean), CollapseFunctionVec(std)]
         @test mean(chn)[:x] ≈ mean(raw)
         @test std(chn)[:x] ≈ std(vec(raw))
         @test quantile(chn, 0.5)[:x] ≈ quantile(vec(raw), 0.5)
+    end
+
+    @testset "weighted statistics" begin
+        # Continuous-time jump process: states with holding times. The time-averaged
+        # (occupation) mean differs from the unweighted mean over the visits.
+        jump_chn = FlexiChain{Symbol}(
+            2,
+            1,
+            Dict(
+                Parameter(:x) => reshape([0.0, 1.0], 2, 1),
+                Extra(:holding_time) => reshape([1.0, 3.0], 2, 1),
+            ),
+        )
+        @test mean(jump_chn)[:x] ≈ 0.5
+        @test mean(jump_chn, weights(vec(jump_chn[Extra(:holding_time)])))[:x] ≈ 0.75
+
+        # Compare against StatsBase on the raw data, for all values of `dims`.
+        n = N_iters * N_chains
+        buffer = rand(n + 1)
+        # (weights, constructor for the same kind of weights)
+        @testset for (w, W) in (
+            (weights(rand(n)), weights),
+            (fweights(rand(1:5, n)), fweights),
+            # weights not backed by a Vector cannot be indexed into in StatsBase
+            (weights(@view buffer[2:end]), weights),
+            (aweights(1:n), aweights),
+            (uweights(n), v -> uweights(length(v))),
+        )
+            wm = reshape(collect(w), N_iters, N_chains)
+            @testset for f in (mean, var, std)
+                @test f(chain, w; warn=false)[:a] ≈ f(vec(as), w)
+                @test f(chain, w; dims=:iter, warn=false)[:a] ≈
+                      [f(as[:, j], W(wm[:, j])) for j in 1:N_chains]
+                @test f(chain, w; dims=:chain, warn=false)[:a] ≈
+                      [f(as[i, :], W(wm[i, :])) for i in 1:N_iters]
+            end
+        end
+
+        # The bias correction depends on the type of weights, so it must be preserved
+        # when the weights are split up by chain.
+        w = aweights(rand(n))
+        wm = reshape(collect(w), N_iters, N_chains)
+        @test var(chain, w; dims=:iter, corrected=true, warn=false)[:a] ≈
+              [var(as[:, j], aweights(wm[:, j]); corrected=true) for j in 1:N_chains]
+
+        @test_throws DimensionMismatch mean(chain, weights(rand(N_iters)))
+
+        @testset "CollapseFunctionWeighted" begin
+            w = weights(rand(n))
+            cfs = [CollapseFunctionWeighted(mean, w), CollapseFunctionWeighted(:v, var, w)]
+            fs = FlexiChains.collapse(chain, cfs; warn=false)
+            @test FlexiChains.stat_indices(fs) == [:mean, :v]
+            @test fs[:a, stat=:mean] ≈ mean(vec(as), w)
+            @test fs[:a, stat=:v] ≈ var(vec(as), w)
+            # Wrong number of weights: every key fails, so every key is skipped
+            bad = CollapseFunctionWeighted(mean, weights(rand(3)))
+            @test isempty(keys(FlexiChains.collapse(chain, [bad]; warn=false)))
+        end
     end
 
     @testset "summarystats" begin

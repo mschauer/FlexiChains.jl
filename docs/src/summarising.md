@@ -126,6 +126,37 @@ Statistics.cor(::FlexiChains.FlexiChain; kwargs...)
 FlexiChains.changerate(::FlexiChains.FlexiChain; kwargs...)
 ```
 
+### Weighted statistics
+
+Some samplers produce draws which are not equally weighted: for example, a continuous-time Markov jump process sampler records each visited state together with its holding time.
+For such chains, `mean`, `var`, and `std` can be passed a `StatsBase.AbstractWeights` with one weight per draw, in the same order as `vec(chain[key])`:
+
+```@example stats
+using FlexiChains: FlexiChain, Parameter, Extra
+using StatsBase: weights
+
+# Two visited states, with holding times 1 and 3.
+jump_chain = FlexiChain{Symbol}(
+    2,
+    1,
+    Dict(
+        Parameter(:x) => reshape([0.0, 1.0], 2, 1),
+        Extra(:holding_time) => reshape([1.0, 3.0], 2, 1),
+    ),
+)
+w = weights(vec(jump_chain[Extra(:holding_time)]))
+
+mean(jump_chain)[:x], mean(jump_chain, w)[:x]
+```
+
+```@docs
+Statistics.mean(::FlexiChains.FlexiChain, ::StatsBase.AbstractWeights; kwargs...)
+Statistics.var(::FlexiChains.FlexiChain, ::StatsBase.AbstractWeights; kwargs...)
+Statistics.std(::FlexiChains.FlexiChain, ::StatsBase.AbstractWeights; kwargs...)
+```
+
+Other weighted statistics can be computed with [`FlexiChains.CollapseFunctionWeighted`](@ref) (see below).
+
 ### Density intervals
 
 It is worth just noting briefly here that FlexiChains has a PosteriorStats extension which allows you to calculate highest density intervals and equal-tailed intervals.
@@ -157,6 +188,7 @@ For many cases, you can construct a `CollapseFunction` using the following short
 ```@docs
 FlexiChains.CollapseFunctionVec
 FlexiChains.CollapseFunctionDiagnostic
+FlexiChains.CollapseFunctionWeighted
 ```
 
 As an example, suppose you have a statistic that calculates the sum of the mean and standard deviation.

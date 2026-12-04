@@ -1,3 +1,8 @@
+# 0.7.5
+
+`mean`, `var`, and `std` now accept a `StatsBase.AbstractWeights` with one weight per draw, e.g. `mean(chain, weights(vec(chain[Extra(:holding_time)])))` to compute time averages for continuous-time Markov jump process samplers.
+`FlexiChains.CollapseFunctionWeighted` can be used with `FlexiChains.collapse` for other weighted statistics.
+
 # 0.7.4
 
 Fix `DimArray(::FlexiChain)` and `DimArray(::FlexiSummary)` (and the `Array` versions too) not working for containers of variables that weren't just plain Arrays.
